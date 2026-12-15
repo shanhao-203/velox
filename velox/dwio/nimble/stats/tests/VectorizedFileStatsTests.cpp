@@ -606,6 +606,143 @@ TEST_F(VectorizedFileStatsTests, schemaBasedRoundTripFlatRow) {
   expectStringStatisticsEqual(stringStat, *actualStringStat);
 }
 
+TEST_F(VectorizedFileStatsTests, stripeStatsRoundTripFlatRow) {
+  auto schema = velox::ROW({{"id", velox::BIGINT()}});
+  auto nimbleType = convertToNimbleType(*schema);
+
+  std::vector<std::vector<std::unique_ptr<ColumnStatistics>>> stripeStats;
+  auto& firstStripe = stripeStats.emplace_back();
+  firstStripe.push_back(std::make_unique<ColumnStatistics>(4, 0, 32, 16));
+  firstStripe.push_back(
+      std::make_unique<IntegralStatistics>(4, 0, 32, 16, 0, 3));
+  auto& secondStripe = stripeStats.emplace_back();
+  secondStripe.push_back(std::make_unique<ColumnStatistics>(4, 0, 32, 16));
+  secondStripe.push_back(
+      std::make_unique<IntegralStatistics>(4, 0, 32, 16, 100, 103));
+
+  VectorizedStripeStats vectorizedStripeStats(stripeStats, leafPool_.get());
+  nimble::Buffer buffer(*leafPool_);
+  const auto serialized = vectorizedStripeStats.serialize(buffer);
+  ASSERT_FALSE(serialized.empty());
+
+  auto deserialized =
+      VectorizedStripeStats::deserialize(serialized, *leafPool_);
+  const auto& roundTrippedStats =
+      deserialized->toStripeColumnStatistics(schema, nimbleType);
+  ASSERT_EQ(roundTrippedStats.size(), 2);
+  ASSERT_EQ(roundTrippedStats[0].size(), 2);
+  ASSERT_EQ(roundTrippedStats[1].size(), 2);
+
+  auto* firstStripeIdStats = roundTrippedStats[0][1]->as<IntegralStatistics>();
+  ASSERT_NE(firstStripeIdStats, nullptr);
+  EXPECT_EQ(firstStripeIdStats->getMin(), 0);
+  EXPECT_EQ(firstStripeIdStats->getMax(), 3);
+
+  auto* secondStripeIdStats = roundTrippedStats[1][1]->as<IntegralStatistics>();
+  ASSERT_NE(secondStripeIdStats, nullptr);
+  EXPECT_EQ(secondStripeIdStats->getMin(), 100);
+  EXPECT_EQ(secondStripeIdStats->getMax(), 103);
+}
+
+// Applies the string length limit to every stripe's stats.
+TEST_F(VectorizedFileStatsTests, stripeStatsApplyStringStatsLengthLimit) {
+  auto schema = velox::ROW({{"name", velox::VARCHAR()}});
+  auto nimbleType = convertToNimbleType(*schema);
+
+  std::vector<std::vector<std::unique_ptr<ColumnStatistics>>> stripeStats;
+  auto& firstStripe = stripeStats.emplace_back();
+  firstStripe.push_back(std::make_unique<ColumnStatistics>(4, 0, 32, 16));
+  firstStripe.push_back(
+      std::make_unique<StringStatistics>(4, 0, 32, 16, "ab", "cd"));
+  auto& secondStripe = stripeStats.emplace_back();
+  secondStripe.push_back(std::make_unique<ColumnStatistics>(4, 0, 32, 16));
+  secondStripe.push_back(
+      std::make_unique<StringStatistics>(4, 0, 32, 16, "a-long-min", "z"));
+
+  VectorizedStripeStats vectorizedStripeStats(
+      stripeStats,
+      leafPool_.get(),
+      VectorizedFileStats::Options{.stringStatsLengthLimit = 2});
+  nimble::Buffer buffer(*leafPool_);
+  auto deserialized = VectorizedStripeStats::deserialize(
+      vectorizedStripeStats.serialize(buffer), *leafPool_);
+  const auto& roundTrippedStats =
+      deserialized->toStripeColumnStatistics(schema, nimbleType);
+  ASSERT_EQ(roundTrippedStats.size(), 2);
+
+  auto* firstStripeNameStats = roundTrippedStats[0][1]->as<StringStatistics>();
+  ASSERT_NE(firstStripeNameStats, nullptr);
+  EXPECT_EQ(firstStripeNameStats->getMin(), "ab");
+  EXPECT_EQ(firstStripeNameStats->getMax(), "cd");
+
+  auto* secondStripeNameStats = roundTrippedStats[1][1]->as<StringStatistics>();
+  ASSERT_NE(secondStripeNameStats, nullptr);
+  EXPECT_EQ(secondStripeNameStats->getMin(), std::nullopt);
+  EXPECT_EQ(secondStripeNameStats->getMax(), "z");
+}
+
+TEST_F(VectorizedFileStatsTests, stripeStatsDeserializeCorruptPayloads) {
+  {
+    const std::string truncatedHeader(4, '\0');
+    NIMBLE_ASSERT_FILE_THROW(
+        VectorizedStripeStats::deserialize(truncatedHeader, *leafPool_),
+        "Stripe stats payload too small for header");
+  }
+  {
+    std::string badVersion(sizeof(uint16_t) + 2 * sizeof(uint32_t), '\0');
+    badVersion[0] = 99;
+    NIMBLE_ASSERT_FILE_THROW(
+        VectorizedStripeStats::deserialize(badVersion, *leafPool_),
+        "Unsupported stripe stats version");
+  }
+  {
+    std::string truncatedLengths(sizeof(uint16_t) + 2 * sizeof(uint32_t), '\0');
+    // numStripes = 2, no length table bytes.
+    truncatedLengths[sizeof(uint16_t)] = 2;
+    NIMBLE_ASSERT_FILE_THROW(
+        VectorizedStripeStats::deserialize(truncatedLengths, *leafPool_),
+        "Stripe stats payload too small for stripe lengths");
+  }
+  {
+    // Trailing bytes after empty (0-stripe) payload must fail as
+    // CORRUPTED_FILE.
+    std::string trailingBytes(
+        sizeof(uint16_t) + 2 * sizeof(uint32_t) + 1, '\0');
+    NIMBLE_ASSERT_FILE_THROW(
+        VectorizedStripeStats::deserialize(trailingBytes, *leafPool_),
+        "Trailing bytes in stripe stats payload");
+  }
+  {
+    // Corrupted numColumns header field must fail as CORRUPTED_FILE.
+    auto schema = velox::ROW({{"id", velox::BIGINT()}});
+    auto nimbleType = convertToNimbleType(*schema);
+    std::vector<std::vector<std::unique_ptr<ColumnStatistics>>> stripeStats;
+    auto& stripe = stripeStats.emplace_back();
+    stripe.push_back(std::make_unique<ColumnStatistics>(2, 0, 16, 8));
+    stripe.push_back(std::make_unique<IntegralStatistics>(2, 0, 16, 8, 1, 2));
+    VectorizedStripeStats validStats(stripeStats, leafPool_.get());
+    nimble::Buffer buffer(*leafPool_);
+    std::string corrupted(validStats.serialize(buffer));
+    // Overwrite numColumns (bytes 6..9) from 2 to 99.
+    corrupted[sizeof(uint16_t) + sizeof(uint32_t)] = 99;
+    auto deserialized =
+        VectorizedStripeStats::deserialize(corrupted, *leafPool_);
+    NIMBLE_ASSERT_FILE_THROW(
+        deserialized->toStripeColumnStatistics(schema, nimbleType),
+        "Stripe stats column count mismatch");
+  }
+  {
+    std::string truncatedContent(
+        sizeof(uint16_t) + 2 * sizeof(uint32_t) + sizeof(uint64_t), '\0');
+    // numStripes = 1, payloadLength = 16, 0 bytes remaining.
+    truncatedContent[sizeof(uint16_t)] = 1;
+    truncatedContent[sizeof(uint16_t) + 2 * sizeof(uint32_t)] = 16;
+    NIMBLE_ASSERT_FILE_THROW(
+        VectorizedStripeStats::deserialize(truncatedContent, *leafPool_),
+        "Stripe stats payload too small for stripe content");
+  }
+}
+
 TEST_F(VectorizedFileStatsTests, schemaBasedRoundTripNestedRow) {
   // Create a nested row schema
   auto schema = velox::ROW(

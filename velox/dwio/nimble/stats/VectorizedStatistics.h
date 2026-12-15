@@ -213,4 +213,61 @@ class VectorizedFileStats {
   std::unique_ptr<detail::LazyFileStatsReader> lazyReader_;
 };
 
+/// Packs per-stripe vectorized column statistics (one VectorizedFileStats per
+/// stripe) into a single file-level optional section (kStripeStatsSection).
+/// Allows scan planners to prune entire stripes on non-key columns in memory
+/// without loading per-stripe metadata or per-stripe-group chunk stats.
+///
+/// Not thread-safe: toStripeColumnStatistics() lazily populates stripeStats_
+/// on first call, so an instance must not be shared across threads.
+class VectorizedStripeStats {
+ public:
+  VectorizedStripeStats(
+      const std::vector<std::vector<std::unique_ptr<ColumnStatistics>>>&
+          stripeStats,
+      velox::memory::MemoryPool* pool)
+      : VectorizedStripeStats(
+            stripeStats,
+            pool,
+            VectorizedFileStats::Options{}) {}
+
+  VectorizedStripeStats(
+      const std::vector<std::vector<std::unique_ptr<ColumnStatistics>>>&
+          stripeStats,
+      velox::memory::MemoryPool* pool,
+      VectorizedFileStats::Options options);
+
+  std::string_view serialize(nimble::Buffer& buffer);
+
+  static std::unique_ptr<VectorizedStripeStats> deserialize(
+      std::string_view payload,
+      velox::memory::MemoryPool& pool);
+
+  // Lazily materializes and caches the per-stripe column statistics. Mutates
+  // stripeStats_ on first call; see the thread-safety note above.
+  const std::vector<std::vector<std::unique_ptr<ColumnStatistics>>>&
+  toStripeColumnStatistics(
+      const velox::TypePtr& schema,
+      const std::shared_ptr<const nimble::Type>& nimbleType);
+
+  // Materializes if needed, then transfers ownership of the cached stats to the
+  // caller. Use this for single-use extraction when the VectorizedStripeStats
+  // instance will be discarded afterward.
+  std::vector<std::vector<std::unique_ptr<ColumnStatistics>>>
+  takeStripeColumnStatistics(
+      const velox::TypePtr& schema,
+      const std::shared_ptr<const nimble::Type>& nimbleType);
+
+ private:
+  VectorizedStripeStats(
+      uint32_t numStripes,
+      uint32_t numColumns,
+      std::vector<std::unique_ptr<VectorizedFileStats>> stripeFileStats);
+
+  uint32_t numStripes_{0};
+  uint32_t numColumns_{0};
+  std::vector<std::unique_ptr<VectorizedFileStats>> stripeFileStats_;
+  std::vector<std::vector<std::unique_ptr<ColumnStatistics>>> stripeStats_;
+};
+
 } // namespace facebook::nimble

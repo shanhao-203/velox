@@ -5193,6 +5193,115 @@ TEST_F(WriterTest, rawSizeWritten) {
   }
 }
 
+// The per-writer option decides whether the stripe statistics section is
+// written; unset, the feature gate (default off) decides.
+TEST_F(WriterTest, stripeStatsWriteOption) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto vector = vectorMaker.rowVector(
+      {"c0"}, {vectorMaker.flatVector<int64_t>({1, 2, 3, 4, 5})});
+  const auto hasStripeStats = [&](std::optional<bool> stripeStatsWrite) {
+    std::string file;
+    nimble::WriterOptions options;
+    options.stripeStatsWrite = stripeStatsWrite;
+    nimble::Writer writer(
+        vector->type(),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        options);
+    writer.write(vector);
+    writer.close();
+    auto tablet = nimble::TabletReader::create(
+        std::make_shared<velox::InMemoryReadFile>(file),
+        leafPool_.get(),
+        makeTestTabletOptions(leafPool_.get()));
+    return tablet->optionalSections().contains(
+        std::string(nimble::kStripeStatsSection));
+  };
+  EXPECT_TRUE(hasStripeStats(true));
+  EXPECT_FALSE(hasStripeStats(false));
+  EXPECT_FALSE(hasStripeStats(std::nullopt));
+}
+
+// Multi-stripe writes with stripeStatsWrite=true emit per-stripe stats and
+// merge them accurately into file-level statistics (including NaN clearing).
+TEST_F(WriterTest, stripeStatsMultiStripeMergedFileStats) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto stripe1 = vectorMaker.rowVector(
+      {"id", "val", "score", "name"},
+      {vectorMaker.flatVector<int64_t>({10, 20, 30}),
+       vectorMaker.flatVector<double>({1.5, 2.5, 3.5}),
+       vectorMaker.flatVector<double>({1.0, 2.0, 3.0}),
+       vectorMaker.flatVector<std::string>({"b", "d", "f"})});
+  auto stripe2 = vectorMaker.rowVector(
+      {"id", "val", "score", "name"},
+      {vectorMaker.flatVector<int64_t>({-5, 100}),
+       vectorMaker.flatVector<double>({-2.0, 9.5}),
+       vectorMaker.flatVector<double>(
+           {std::numeric_limits<double>::quiet_NaN(), 5.0}),
+       vectorMaker.flatVector<std::string>({"a", "z"})});
+
+  std::string file;
+  nimble::WriterOptions options;
+  options.stripeStatsWrite = true;
+  options.flushPolicyFactory = []() {
+    return std::make_unique<nimble::LambdaFlushPolicy>(
+        /*flushLambda=*/[](const nimble::StripeProgress&) { return true; });
+  };
+  nimble::Writer writer(
+      stripe1->type(),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *rootPool_,
+      options);
+  writer.write(stripe1);
+  writer.write(stripe2);
+  writer.close();
+
+  auto tablet = nimble::TabletReader::create(
+      std::make_shared<velox::InMemoryReadFile>(file),
+      leafPool_.get(),
+      makeTestTabletOptions(leafPool_.get()));
+  ASSERT_EQ(tablet->stripeCount(), 2);
+  ASSERT_TRUE(tablet->optionalSections().contains(
+      std::string(nimble::kStripeStatsSection)));
+  ASSERT_TRUE(tablet->optionalSections().contains(
+      std::string(nimble::kVectorizedStatsSection)));
+
+  const auto nimbleType = nimble::convertToNimbleType(*stripe1->type());
+  const auto stripeSection =
+      tablet->loadOptionalSection(std::string(nimble::kStripeStatsSection));
+  ASSERT_TRUE(stripeSection.has_value());
+  auto stripeStats = nimble::VectorizedStripeStats::deserialize(
+      stripeSection->content(), *leafPool_);
+  const auto& perStripe =
+      stripeStats->toStripeColumnStatistics(stripe1->type(), nimbleType);
+  ASSERT_EQ(perStripe.size(), 2);
+  EXPECT_EQ(perStripe[0][1]->as<nimble::IntegralStatistics>()->getMin(), 10);
+  EXPECT_EQ(perStripe[0][1]->as<nimble::IntegralStatistics>()->getMax(), 30);
+  EXPECT_EQ(perStripe[1][1]->as<nimble::IntegralStatistics>()->getMin(), -5);
+  EXPECT_EQ(perStripe[1][1]->as<nimble::IntegralStatistics>()->getMax(), 100);
+
+  const auto fileSection =
+      tablet->loadOptionalSection(std::string(nimble::kVectorizedStatsSection));
+  ASSERT_TRUE(fileSection.has_value());
+  auto fileStats = nimble::VectorizedFileStats::deserialize(
+      fileSection->content(), *leafPool_);
+  const auto merged =
+      fileStats->toColumnStatistics(stripe1->type(), nimbleType);
+  ASSERT_EQ(merged.size(), 5);
+  EXPECT_EQ(merged[0]->getValueCount(), 5);
+  EXPECT_EQ(merged[1]->as<nimble::IntegralStatistics>()->getMin(), -5);
+  EXPECT_EQ(merged[1]->as<nimble::IntegralStatistics>()->getMax(), 100);
+  EXPECT_EQ(merged[2]->as<nimble::FloatingPointStatistics>()->getMin(), -2.0);
+  EXPECT_EQ(merged[2]->as<nimble::FloatingPointStatistics>()->getMax(), 9.5);
+  // Stripe 2 had NaN in `score`, so merged file-level bounds must be cleared.
+  EXPECT_EQ(
+      merged[3]->as<nimble::FloatingPointStatistics>()->getMin(), std::nullopt);
+  EXPECT_EQ(
+      merged[3]->as<nimble::FloatingPointStatistics>()->getMax(), std::nullopt);
+  EXPECT_EQ(merged[4]->as<nimble::StringStatistics>()->getMin(), "a");
+  EXPECT_EQ(merged[4]->as<nimble::StringStatistics>()->getMax(), "z");
+}
+
 // Applies the writer's string stats length limit to the vectorized file stats:
 // a max longer than the default 64 bytes is absent, while the short min stays.
 TEST_F(WriterTest, vectorizedStatsDropStringMinMaxOverLengthLimit) {

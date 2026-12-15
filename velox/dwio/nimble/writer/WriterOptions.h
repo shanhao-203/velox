@@ -97,6 +97,15 @@ struct WriterOptions {
   /// Enable vectorized stats for applicable schema shapes.
   bool enableVectorizedStats{true};
 
+  /// Emits the per-stripe statistics optional section (kStripeStatsSection) in
+  /// one file-level payload so scan planners can prune whole stripes on non-key
+  /// columns without loading per-stripe-group chunk stats or stripe metadata,
+  /// including full ColumnStatistics fields (value/null counts, logical and
+  /// physical sizes, string length-limited min/max, deduplicated stats) even
+  /// when chunk stats are absent. Off by default and emitted only when
+  /// enableVectorizedStats is true.
+  std::optional<bool> stripeStatsWrite;
+
   /// Longest string min/max, in bytes, kept in vectorized stats. Longer values
   /// are written as absent, matching the DWRF writer's default limit.
   uint32_t vectorizedStatsStringLengthLimit{64};
