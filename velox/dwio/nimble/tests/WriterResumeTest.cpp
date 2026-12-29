@@ -91,8 +91,8 @@ class WriterResumeTest : public ::testing::Test {
 
 // Retain cleanup observations after a writer releases its append handle.
 struct CheckpointFileState {
-  // Count explicit closes, including cleanup after a failed resume.
-  uint32_t closeCalls{0};
+  // Record the seal flag for each close in order across writer lifetimes.
+  std::vector<bool> seals;
   // Inject a storage error during cleanup.
   bool failClose{false};
   // Count opens of the file for write.
@@ -119,8 +119,8 @@ class RecordingCheckpointWriteFile final : public velox::WriteFile {
 
   void flush() override {}
 
-  void close() override {
-    ++state_.closeCalls;
+  void close(bool seal = true) override {
+    state_.seals.push_back(seal);
     if (state_.failClose) {
       throw std::runtime_error("Injected checkpoint close failure");
     }
@@ -430,7 +430,7 @@ void expectFailedResume(
     uint32_t expectedWriteOpens) {
   EXPECT_EQ(bytes, before);
   EXPECT_EQ(state.writeOpens, expectedWriteOpens);
-  EXPECT_EQ(state.closeCalls, expectedWriteOpens);
+  EXPECT_EQ(state.seals, std::vector<bool>(expectedWriteOpens, false));
 }
 
 // Returns the encoding layout of every chunk of the scalar column at
@@ -528,7 +528,7 @@ TEST_F(WriterResumeTest, suspendResumeMatchesSinglePass) {
   EXPECT_EQ(
       after->checksum(),
       nimble::TabletReader::calculateChecksum(*leafPool_, readFile.get()));
-  EXPECT_EQ(state.closeCalls, 2);
+  EXPECT_THAT(state.seals, testing::ElementsAre(false, true));
   EXPECT_EQ(suspendedWriterSize(*resumed), file.size());
   expectCheckpointRows(file, *leafPool_, input);
   expectCheckpointRows(referenceFile, *leafPool_, input);
@@ -558,7 +558,7 @@ TEST_F(WriterResumeTest, resumeThenCloseFinalizesInPlace) {
   EXPECT_EQ(after->tabletRowCount(), before->tabletRowCount());
   ASSERT_EQ(after->stripeCount(), before->stripeCount());
   EXPECT_EQ(after->stripeOffset(0), before->stripeOffset(0));
-  EXPECT_EQ(state.closeCalls, 1);
+  EXPECT_THAT(state.seals, testing::ElementsAre(true));
   auto readFile = std::make_shared<velox::InMemoryReadFile>(std::string{file});
   EXPECT_EQ(
       after->checksum(),
@@ -606,7 +606,7 @@ TEST_F(WriterResumeTest, resumeAcrossSuspendCycles) {
     EXPECT_EQ(tablet->stripeOffset(stripe), originalOffsets[stripe]);
     EXPECT_EQ(tablet->stripeRowCount(stripe), 2);
   }
-  EXPECT_EQ(state.closeCalls, 4);
+  EXPECT_THAT(state.seals, testing::ElementsAre(false, false, false, true));
   auto readFile = std::make_shared<velox::InMemoryReadFile>(std::string{file});
   EXPECT_EQ(
       tablet->checksum(),
@@ -897,7 +897,7 @@ TEST_F(WriterResumeTest, resumeRetryAfterReadFailure) {
         state);
     resumed->write(input->slice(2, 2));
     resumed->close();
-    EXPECT_EQ(state.closeCalls, 1);
+    EXPECT_THAT(state.seals, testing::ElementsAre(true));
     expectCheckpointRows(file, *leafPool_, input);
     const auto tablet = checkpointTablet(file, *leafPool_);
     auto goodReadFile =
