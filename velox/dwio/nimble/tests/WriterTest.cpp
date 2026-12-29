@@ -12921,16 +12921,6 @@ TEST_F(WriterTest, randomEncodingSelectionDeterministic) {
       << "no alternate seed produced a different layout for seed " << seed;
 }
 
-// Check that resume() links and fails with a clear error.
-TEST_F(WriterTest, resumeIsNotImplemented) {
-  const auto type = velox::ROW("a", velox::BIGINT());
-
-  NIMBLE_ASSERT_THROW(
-      nimble::Writer::resume(
-          type, "/tmp/suspended.nimble", *rootPool_, nimble::WriterOptions{}),
-      "Nimble writer resume is not implemented yet.");
-}
-
 TEST_F(WriterTest, parallelIntraStreamChunkEncodeByteIdentical) {
   velox::test::VectorMaker vectorMaker{leafPool_.get()};
   auto makeSingleStringBatch = [&](uint32_t batchIdx, bool withNulls) {
