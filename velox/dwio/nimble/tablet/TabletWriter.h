@@ -198,6 +198,12 @@ class TabletWriter {
     return file_->size();
   }
 
+  /// Returns the whole-file checksum. Before close(), it has been fed every
+  /// byte written so far.
+  const Checksum& checksum() const {
+    return *checksum_;
+  }
+
   Stats stats() const {
     return stats_;
   }

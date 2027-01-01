@@ -82,17 +82,20 @@ class Writer : public velox::dwio::common::Writer {
   /// bytes for the caller (or the sink) to discard.
   void abort() override;
 
-  /// Flushes the in-flight stripe, writes a footer and postscript plus a
-  /// `columnar.checkpoint` optional section, and closes the underlying file
-  /// without finalizing it. The storage object is left unsealed so that
-  /// resume() can append to it, and the writer rejects further writes.
+  /// Closes the file as close() does, with a `columnar.checkpoint` section
+  /// after the other sections, so that resume() can append to it. Then the
+  /// file is complete and readable. Its size is in
+  /// runtimeStats()[RuntimeStats::kWrittenBytes]. The writer rejects further
+  /// writes.
   ///
-  /// The result has a valid footer and remains structurally inspectable. It
-  /// may omit serving artifacts that require the complete file, such as the
-  /// finalized index and shared-dictionary catalogs. See
-  /// TabletReader::suspended().
+  /// Requires a backend that allows append after close(). Throws
+  /// NIMBLE_NOT_IMPLEMENTED before writing anything for features that cannot
+  /// cross a suspend yet: shared dictionaries, cluster, dense and vector
+  /// indexes, chunk statistics (including the chunk index) and column
+  /// statistics.
   ///
-  /// Not implemented yet.
+  /// NOTE: !!! This is under experimentation and please do not turn on in
+  /// production use case !!!
   void suspend();
 
   /// Reopens the suspended file at 'path' and rebuilds writer state from it,
@@ -367,6 +370,10 @@ class Writer : public velox::dwio::common::Writer {
   void writeColumnStats();
   // Writes the serialized Nimble schema section built from the writer context.
   void writeSchema();
+  // Writes the checkpoint section of a suspended file from the TabletWriter
+  // close callback, after the callback's other sections. Its data checksum
+  // state covers all but at most 256 bytes before the checkpoint.
+  void writeCheckpoint();
   // Writes the dictionary catalog and any file-scope alphabet payloads.
   // File-scope alphabet bytes go through writeDataFn so the catalog can point
   // at their final file offsets.
@@ -512,6 +519,9 @@ class Writer : public velox::dwio::common::Writer {
   std::unique_ptr<FieldWriter> rootWriter_;
   // Records null top-level rows that are preserved in the output streams.
   bool hasTopLevelNulls_{false};
+
+  // Set by suspend() so close() also writes the checkpoint section.
+  bool suspending_{false};
   std::unique_ptr<Buffer> encodingBuffer_;
 
   // Per-encode-task scratch vector buffer caches. They are retained across

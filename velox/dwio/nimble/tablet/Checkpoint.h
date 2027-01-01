@@ -124,6 +124,13 @@ class Checkpoint {
     return dictionarySpills_;
   }
 
+  /// Serializes a checkpoint with 'nextStreamOffset', 'dataChecksumState', the
+  /// JSON of Checksum::serialize() for the data that the whole-file checksum
+  /// has covered, and no spills.
+  static std::string serialize(
+      uint32_t nextStreamOffset,
+      std::string_view dataChecksumState);
+
   /// Deserializes the `columnar.checkpoint` optional section. Throws when the
   /// section fails flatbuffers verification, or when it was written by a
   /// newer format version than this build knows.
