@@ -311,6 +311,9 @@ class TabletReader {
 
   std::vector<MetadataSection> stripeGroupsMetadata() const;
 
+  /// Returns the index of the stripe group that holds stripe 'stripeIndex'.
+  uint32_t stripeGroupIndex(uint32_t stripeIndex) const;
+
   const std::unordered_map<std::string, MetadataSection>& optionalSections()
       const {
     return optionalSections_;
@@ -633,8 +636,6 @@ class TabletReader {
 
   // Stripe groups.
   //
-  uint32_t stripeGroupIndex(uint32_t stripeIndex) const;
-
   std::shared_ptr<StripeGroup> stripeGroup(uint32_t stripeGroupIndex) const;
 
   // Returns the metadata of each stripe of stripe group 'stripeGroupIndex',

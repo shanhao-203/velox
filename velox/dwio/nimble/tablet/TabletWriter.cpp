@@ -41,6 +41,92 @@ std::unique_ptr<TabletWriter> TabletWriter::create(
       new TabletWriter(file, pool, std::move(options)));
 }
 
+namespace {
+
+// Checks that 'state' describes each stripe once, in one of its stripe groups,
+// and that every stripe and stripe group lies inside the 'existingFileSize'
+// bytes of the file. New stripes go after those bytes. A stripe or stripe group
+// that ends past them cannot be read now, but would read the new bytes once the
+// writer appends.
+void checkpointStateCheck(
+    const Checkpoint::State& state,
+    uint64_t existingFileSize) {
+  NIMBLE_CHECK_FILE(
+      state.fileChecksum != nullptr,
+      "Checkpoint state is missing the file checksum.");
+  const auto numStripes = state.stripeOffsets.size();
+  NIMBLE_CHECK_FILE_EQ(
+      state.stripeRowCounts.size(),
+      numStripes,
+      "Stripe row counts differ in number from stripe offsets.");
+  NIMBLE_CHECK_FILE_EQ(
+      state.stripeSizes.size(),
+      numStripes,
+      "Stripe sizes differ in number from stripe offsets.");
+  NIMBLE_CHECK_FILE_EQ(
+      state.stripeGroupIndices.size(),
+      numStripes,
+      "Stripe group indices differ in number from stripe offsets.");
+  for (size_t stripe = 0; stripe < numStripes; ++stripe) {
+    const auto offset = state.stripeOffsets[stripe];
+    NIMBLE_CHECK_FILE_LE(
+        offset, existingFileSize, "Stripe offset exceeds file size.");
+    NIMBLE_CHECK_FILE_LE(
+        state.stripeSizes[stripe],
+        existingFileSize - offset,
+        "Stripe end exceeds file size.");
+    NIMBLE_CHECK_FILE_LT(
+        state.stripeGroupIndices[stripe],
+        state.stripeGroups.size(),
+        "Stripe group index exceeds stripe group count.");
+  }
+  for (const auto& group : state.stripeGroups) {
+    NIMBLE_CHECK_FILE_LE(
+        group.offset(),
+        existingFileSize,
+        "Stripe group offset exceeds file size.");
+    NIMBLE_CHECK_FILE_LE(
+        group.size(),
+        existingFileSize - group.offset(),
+        "Stripe group end exceeds file size.");
+
+    // close() writes each stripe group's uncompressed size into the footer.
+    NIMBLE_CHECK_FILE(
+        group.uncompressedSize().has_value(),
+        "Stripe group uncompressed size is missing.");
+  }
+}
+
+} // namespace
+
+std::unique_ptr<TabletWriter> TabletWriter::restore(
+    velox::WriteFile* file,
+    const Checkpoint::State& state,
+    velox::memory::MemoryPool& pool,
+    TabletWriter::Options options) {
+  checkpointStateCheck(state, file->size());
+
+  // The writer continues the state's checksum and declares
+  // 'options.checksumType' in the postscript, so the two must agree.
+  NIMBLE_USER_CHECK_EQ(
+      options.checksumType,
+      state.fileChecksum->getType(),
+      "Writer checksum type differs from the checkpoint state's.");
+  auto writer = create(file, pool, std::move(options));
+  writer->restore(state);
+  return writer;
+}
+
+void TabletWriter::restore(const Checkpoint::State& state) {
+  checksum_ = state.fileChecksum;
+  stripeRowCounts_ = state.stripeRowCounts;
+  stripeOffsets_ = state.stripeOffsets;
+  stripeSizes_ = state.stripeSizes;
+  stripeGroupIndices_ = state.stripeGroupIndices;
+  stripeGroups_ = state.stripeGroups;
+  stripeGroupIndex_ = static_cast<uint32_t>(stripeGroups_.size());
+}
+
 TabletWriter::TabletWriter(
     velox::WriteFile* file,
     velox::memory::MemoryPool& pool,
